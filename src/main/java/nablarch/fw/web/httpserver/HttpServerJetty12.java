@@ -7,7 +7,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -15,7 +17,6 @@ import jakarta.servlet.DispatcherType;
 import jakarta.servlet.Filter;
 
 import jakarta.servlet.SessionTrackingMode;
-import nablarch.test.core.http.HttpRequestTestSupportHandler;
 import org.apache.tomcat.JarScanner;
 import org.apache.tomcat.util.scan.StandardJarScanner;
 import org.eclipse.jetty.ee10.annotations.AnnotationConfiguration;
@@ -42,6 +43,9 @@ import nablarch.fw.web.MockHttpRequest;
 import nablarch.fw.web.ResourceLocator;
 import org.eclipse.jetty.ee10.webapp.WebInfConfiguration;
 import org.eclipse.jetty.ee10.webapp.WebXmlConfiguration;
+import org.eclipse.jetty.io.EndPoint;
+import nablarch.core.log.Logger;
+import nablarch.core.log.LoggerManager;
 import org.eclipse.jetty.util.resource.ResourceFactory;
 
 /**
@@ -60,6 +64,20 @@ public class HttpServerJetty12 extends HttpServer {
 
     /** 自動テスト実行用コネクター */
     private LocalConnector localConnector;
+
+    /** ロガー */
+    private static final Logger LOGGER = LoggerManager.get(HttpServerJetty12.class);
+
+    /** 応答とリクエストの処理の完了を待つ時間（秒） */
+    private static final long TIMEOUT_SECONDS = 10L;
+
+    /**
+     * {@link #handle(HttpRequest, ExecutionContext)} で送ったリクエストの、処理の完了を待つラッチ。
+     * <p>
+     * キーはリクエストを送った接続。{@link LocalConnector} は送るたびに接続を作るので、接続とリクエストは 1 対 1 になる。
+     * </p>
+     */
+    private final Map<EndPoint, CountDownLatch> requestCompletions = new ConcurrentHashMap<>();
 
     /**
      * サーバを起動する。
@@ -109,6 +127,15 @@ public class HttpServerJetty12 extends HttpServer {
 
         localConnector = new LocalConnector(jetty, httpConnectionFactory);
         initialize(localConnector);
+        // Jetty はリクエストの処理がすべて終わったとき（アプリに届かなかった場合も含む）にリクエストログを呼ぶ。
+        // これを、handle で送ったリクエストの処理が終わった合図に使う。
+        jetty.setRequestLog((request, response) -> {
+            CountDownLatch completion = requestCompletions.remove(
+                    request.getConnectionMetaData().getConnection().getEndPoint());
+            if (completion != null) {
+                completion.countDown();
+            }
+        });
         try {
             jetty.start();
         } catch (RuntimeException e) {
@@ -160,12 +187,9 @@ public class HttpServerJetty12 extends HttpServer {
             ((MockHttpRequest) req).setHost("127.0.0.1");
         }
 
-        final CountDownLatch latch = new CountDownLatch(1);
-        sourceContext.setRequestScopedVar(HttpRequestTestSupportHandler.NABLARCH_JETTY_CONNECTOR_LATCH, latch);
         try {
             byte[] rawReq = req.toString().getBytes();
-            ByteBuffer response = localConnector.getResponse(ByteBuffer.wrap(rawReq));
-            latch.await(10L, TimeUnit.SECONDS);
+            ByteBuffer response = sendAndWaitForCompletion(rawReq);
             byte[] rawRes = new byte[response.remaining()];
             response.get(rawRes);
             HttpResponse res = HttpResponse.parse(rawRes);
@@ -177,6 +201,34 @@ public class HttpServerJetty12 extends HttpServer {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * リクエストを送り、応答を受け取ったうえで、サーバ側のリクエストの処理が終わるまで待つ。
+     * <p>
+     * 応答は、サーバ側の処理がすべて終わる前にそろうことがある（JSP へのフォワードで応答を書き終えたあとも、
+     * 呼び出し元のハンドラの後処理が続く場合など）。テストは処理が終わったあとの状態を確かめるため、
+     * 応答を受け取ったあと、Jetty がリクエストの処理の完了を知らせるまで待つ。
+     * </p>
+     *
+     * @param rawReq HTTPリクエストメッセージ
+     * @return HTTPレスポンスメッセージ
+     * @throws Exception 送受信に失敗した場合、または待っている間に割り込まれた場合
+     */
+    private ByteBuffer sendAndWaitForCompletion(byte[] rawReq) throws Exception {
+        LocalConnector.LocalEndPoint endPoint = localConnector.connect();
+        CountDownLatch completion = new CountDownLatch(1);
+        requestCompletions.put(endPoint, completion);
+        try {
+            endPoint.addInput(ByteBuffer.wrap(rawReq));
+            ByteBuffer response = endPoint.waitForResponse(false, TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (!completion.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                LOGGER.logWarn("the request processing did not complete within " + TIMEOUT_SECONDS + " seconds.");
+            }
+            return response;
+        } finally {
+            requestCompletions.remove(endPoint);
         }
     }
 
